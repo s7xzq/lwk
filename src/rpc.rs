@@ -1,5 +1,9 @@
-//! Local Windows Named Pipe JSON-lines RPC (`\\.\pipe\lowkey-rpc`) between
-//! the resident headless daemon (`lowkeyd.exe`) and the ephemeral UI (`lowkey.exe`).
+//! Local Windows Named Pipe JSON-lines RPC between the resident headless daemon
+//! (`lowkeyd.exe`) and the ephemeral UI (`lowkey.exe`).
+//!
+//! Uses TWO separate one-way named pipes (`lowkey-rpc-ev` for daemon -> UI
+//! snapshots and `lowkey-rpc-cmd` for UI -> daemon commands) so reads and
+//! writes never share a synchronous Windows pipe handle and can never deadlock.
 
 use core::ffi::c_void;
 use serde_json::Value;
@@ -8,9 +12,11 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::windows::io::FromRawHandle;
 use std::sync::{Arc, Mutex};
 
-pub const PIPE_NAME: &str = r"\\.\pipe\lowkey-rpc";
+const PIPE_EV: &str = r"\\.\pipe\lowkey-rpc-ev";
+const PIPE_CMD: &str = r"\\.\pipe\lowkey-rpc-cmd";
 
-const PIPE_ACCESS_DUPLEX: u32 = 0x0000_0003;
+const PIPE_ACCESS_INBOUND: u32 = 0x0000_0001;
+const PIPE_ACCESS_OUTBOUND: u32 = 0x0000_0002;
 const PIPE_TYPE_BYTE: u32 = 0x0000_0000;
 const PIPE_READMODE_BYTE: u32 = 0x0000_0000;
 const PIPE_WAIT: u32 = 0x0000_0000;
@@ -57,7 +63,7 @@ pub fn acquire_daemon_lock() -> Option<usize> {
     }
 }
 
-/// Thread-safe handle to write JSON-line messages to the currently connected UI.
+/// Thread-safe handle to write JSON-line snapshots to the currently connected UI.
 #[derive(Clone, Default)]
 pub struct UiWriter {
     inner: Arc<Mutex<Option<File>>>,
@@ -85,7 +91,7 @@ impl UiWriter {
     }
 }
 
-/// Spawn the daemon's named-pipe accept loop. Sleeps on `ConnectNamedPipe` with
+/// Spawn the daemon's two-pipe accept loop. Sleeps on `ConnectNamedPipe` with
 /// 0 wakeups/sec when no UI is open.
 pub fn start_server(
     writer: UiWriter,
@@ -93,41 +99,69 @@ pub fn start_server(
     on_cmd: impl Fn(Value) + Send + 'static,
 ) {
     std::thread::spawn(move || {
-        let name = wide(PIPE_NAME);
+        let ev_name = wide(PIPE_EV);
+        let cmd_name = wide(PIPE_CMD);
         let invalid = -1isize as *mut c_void;
         loop {
-            let h = unsafe {
+            let h_ev = unsafe {
                 CreateNamedPipeW(
-                    name.as_ptr(),
-                    PIPE_ACCESS_DUPLEX,
+                    ev_name.as_ptr(),
+                    PIPE_ACCESS_OUTBOUND,
                     PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
                     PIPE_UNLIMITED_INSTANCES,
                     65536,
+                    0,
+                    0,
+                    std::ptr::null(),
+                )
+            };
+            if h_ev.is_null() || h_ev == invalid {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                continue;
+            }
+            let h_cmd = unsafe {
+                CreateNamedPipeW(
+                    cmd_name.as_ptr(),
+                    PIPE_ACCESS_INBOUND,
+                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                    PIPE_UNLIMITED_INSTANCES,
+                    0,
                     65536,
                     0,
                     std::ptr::null(),
                 )
             };
-            if h.is_null() || h == invalid {
+            if h_cmd.is_null() || h_cmd == invalid {
+                unsafe { CloseHandle(h_ev); }
                 std::thread::sleep(std::time::Duration::from_millis(500));
                 continue;
             }
-            let ok = unsafe { ConnectNamedPipe(h, std::ptr::null_mut()) };
-            if ok == 0 && unsafe { GetLastError() } != ERROR_PIPE_CONNECTED {
+
+            // Wait for UI to open the event pipe, then the command pipe.
+            let ok_ev = unsafe { ConnectNamedPipe(h_ev, std::ptr::null_mut()) };
+            if ok_ev == 0 && unsafe { GetLastError() } != ERROR_PIPE_CONNECTED {
                 unsafe {
-                    CloseHandle(h);
+                    CloseHandle(h_ev);
+                    CloseHandle(h_cmd);
                 }
                 continue;
             }
-            let file = unsafe { File::from_raw_handle(h) };
-            let Ok(write_clone) = file.try_clone() else {
+            let ok_cmd = unsafe { ConnectNamedPipe(h_cmd, std::ptr::null_mut()) };
+            if ok_cmd == 0 && unsafe { GetLastError() } != ERROR_PIPE_CONNECTED {
+                unsafe {
+                    CloseHandle(h_ev);
+                    CloseHandle(h_cmd);
+                }
                 continue;
-            };
-            writer.set(Some(write_clone));
+            }
+
+            let ev_file = unsafe { File::from_raw_handle(h_ev) };
+            let cmd_file = unsafe { File::from_raw_handle(h_cmd) };
+            writer.set(Some(ev_file));
             on_connect();
 
             // Read JSON-line commands from the connected UI until it closes.
-            let reader = BufReader::new(file);
+            let reader = BufReader::new(cmd_file);
             for line in reader.lines() {
                 let Ok(line) = line else { break };
                 if let Ok(v) = serde_json::from_str::<Value>(line.trim()) {
@@ -140,9 +174,10 @@ pub fn start_server(
 }
 
 /// Connect to a running `lowkeyd.exe` from the ephemeral UI (`lowkey.exe`).
+/// Returns `(read_events_pipe, write_commands_pipe)`.
 #[allow(dead_code)]
 pub fn connect_client() -> std::io::Result<(File, File)> {
-    let f = OpenOptions::new().read(true).write(true).open(PIPE_NAME)?;
-    let w = f.try_clone()?;
-    Ok((f, w))
+    let read_pipe = OpenOptions::new().read(true).open(PIPE_EV)?;
+    let write_pipe = OpenOptions::new().write(true).open(PIPE_CMD)?;
+    Ok((read_pipe, write_pipe))
 }
