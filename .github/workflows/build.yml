@@ -1,0 +1,33 @@
+name: Build Windows exe
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build headless daemon (lowkeyd.exe)
+        run: cargo build --release --no-default-features --bin lowkeyd
+
+      - name: Build ephemeral UI (lowkey.exe)
+        run: cargo build --release --features ui --bin lowkey
+
+      - name: Upload Windows binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: lowkey-windows-x64
+          path: |
+            target/release/lowkey.exe
+            target/release/lowkeyd.exe
+          if-no-files-found: error
